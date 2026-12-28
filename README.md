@@ -31,14 +31,15 @@ age-keygen -y backup-key.txt
 (строку вида `age1…`) и нажмите Enter.
 
 ```console
-python backup.py backup --ask-recipient notes
+python backup.py backup notes
 ```
 
 Скрипт выведет путь к архиву в папке `backups`. Проверьте восстановление,
-подставив полученное имя файла.
+подставив полученное имя файла. В ответ на запрос пути к приватному
+ключу введите `backup-key.txt`.
 
 ```console
-python backup.py decrypt backups/notes_2026-12-28_16-50-00Z.tar.gz.age -i backup-key.txt -o check.tar.gz
+python backup.py decrypt backups/notes_2026-12-28_16-50-00Z.tar.gz.age -o check.tar.gz
 tar -tf check.tar.gz
 ```
 
@@ -48,27 +49,32 @@ tar -tf check.tar.gz
 
 ## Как передать публичный ключ
 
-- `backup --ask-recipient` запрашивает один ключ на весь запуск. Ввод
-  виден в терминале. Скрипт не сохраняет его в файл или конфигурацию.
-- `backup --recipient "age1…"` принимает ключ аргументом. Замените
-  `age1…` полной строкой ключа.
+По умолчанию `backup` запрашивает публичный ключ в терминале. Ввод
+виден на экране и не сохраняется в конфигурацию. Если выбрано несколько
+задач, скрипт перечислит задачи без `recipient_file` и попросит один
+общий ключ для них. Остальные задачи используют свои файлы ключей.
+Даже существующий `keys/recipient.txt` автоматически не подставляется.
+
+Для всего запуска можно выбрать одну из трёх опций с приоритетом над
+настройками задач.
+
+- `backup --recipient "age1…"` принимает полную строку публичного ключа.
 - `backup --recipient-file ./keys/team.txt` читает файл публичных ключей
   (UTF-8 без BOM, по одному ключу на строку).
+- `backup --ask-recipient` принудительно запрашивает один ключ для всех задач.
 
-Выберите одну из этих опций. Она действует на все выбранные задачи.
-Без опций скрипт использует `recipient_file` каждой задачи. Если файла
-нет, команда завершится с ошибкой без запроса ввода.
+Для запуска по расписанию сохраните публичный ключ в `keys/recipient.txt`
+рядом с конфигурацией и добавьте в `config.toml` следующий раздел.
 
-Для запуска по расписанию создайте каталог `keys` рядом с конфигурацией,
-сохраните публичный ключ в `keys/recipient.txt` и выполните
-
-```console
-python backup.py config validate
-python backup.py backup
+```toml
+[defaults]
+recipient_file = "./keys/recipient.txt"
 ```
 
-`config validate` проверяет наличие файла ключей из настроек даже
-если для ручного запуска вы планируете использовать `--ask-recipient`.
+Можно также указать `recipient_file` внутри отдельной задачи.
+Если явно указанный файл отсутствует, скрипт завершится с ошибкой
+без запроса другого ключа. Команда `config validate` выполняется без
+запросов и проверяет только явно настроенные файлы публичных ключей.
 
 ## Несколько задач и облако
 
@@ -83,13 +89,13 @@ python backup.py backup
 output_dir = "./backups"
 exclude = ["*.tmp", ".DS_Store"]
 
-[backups.passwords]
-paths = ["./vault.kdbx"]
+[backups.music]
+paths = ["./song.mp3"]
 format = "zip"
 
-[backups.obsidian]
-paths = ["~/Documents/Obsidian"]
-destinations = ["gdrive:Backups/notes"]
+[backups.documents]
+paths = ["~/Documents"]
+destinations = ["gdrive:Backups/documents"]
 keep_local = false
 ```
 
@@ -112,23 +118,52 @@ keep_local = false
 ```console
 python backup.py --help
 python backup.py backup
-python backup.py backup passwords
-python backup.py backup passwords obsidian
-python backup.py backup --recipient-file ./keys/recipient.txt passwords
+python backup.py backup music
+python backup.py backup music documents
+python backup.py backup --recipient-file ./keys/recipient.txt music
 python backup.py config show
-python backup.py config show obsidian
+python backup.py config show documents
 python backup.py config validate
 python backup.py --config config.json backup
 python backup.py --config /path/to/other.toml config show
 ```
 
-По умолчанию используется `config.toml` из текущей рабочей директории.
-Аргумент `--config` указывается перед подкомандой. Сам файл и пути в
-нём могут находиться где угодно; относительные локальные пути в
-настройках разрешаются относительно **директории конфигурационного
-файла**, а не рабочей директории. Поддерживается `~` для домашней
-директории пользователя. Например, `D:/Documents/Obsidian` на Windows
-или `/home/user/Documents/Obsidian` на Linux.
+## Локальные пути
+
+По умолчанию скрипт ищет `config.toml` в текущей рабочей директории.
+Опцию `--config` указывайте перед подкомандой.
+
+- В TOML и JSON относительные пути отсчитываются от папки конфигурации.
+  Это относится к `paths`, `output_dir`, `recipient_file` и `identity_file`.
+- В аргументах CLI и при вводе пути к приватному ключу отсчёт идёт от
+  текущей рабочей директории. В командной строке заключайте пути с
+  пробелами в кавычки. При интерактивном запросе вводите путь без кавычек.
+- `~` в начале пути означает домашнюю папку текущего пользователя,
+  `.` — текущую папку для этого пути, `..` — родительскую.
+  Если источник — вся домашняя папка, выберите `output_dir` вне неё.
+
+Например, запустите команду из каталога, содержащего папки `settings`,
+`Documents` и `keys`.
+
+```console
+python backup.py --config settings/job.toml backup --recipient-file "./keys/public key.txt"
+```
+
+В файле `settings/job.toml` укажите
+
+```toml
+[backups.documents]
+paths = ["../Documents"]
+output_dir = "~/Backups"
+```
+
+Скрипт возьмёт `Documents` рядом с `settings`, прочитает ключ из `keys`
+и сохранит архив в папке `Backups` домашнего каталога.
+
+На Windows удобно писать `D:/Documents` или `~/Documents`. Для обратных
+слешей используйте одинарные кавычки в TOML (`paths = ['D:\Documents']`)
+или удваивайте слеши в JSON (`"paths": ["D:\\Documents"]`).
+Пути интерпретируются по правилам ОС, где запущен скрипт.
 
 `config show` выводит итоговые настройки (JSON) без запуска архивации.
 `config validate` проверяет структуру всех задач и наличие корневых
@@ -143,15 +178,14 @@ python backup.py --config /path/to/other.toml config show
 при переопределении заменяются полностью, а не объединяются.
 Например, `destinations = []` сохраняет копию только локально.
 
-Относительные пути в аргументах CLI отсчитываются от текущей рабочей
-директории. Парольный режим Age не используется.
+Парольный режим Age не используется.
 
 | Поле | Встроенное значение | Значение |
 |---|---|---|
 | format | tar.gz | tar, tar.gz, tar.bz2, tar.xz или zip |
 | compression_level | 6 | Целое 1–9, для tar без сжатия игнорируется |
 | output_dir | ./backups | Локальный каталог зашифрованных архивов |
-| recipient_file | ./keys/recipient.txt | Файл публичных ключей Age |
+| recipient_file | запрос в CLI | Файл публичных ключей Age |
 | destinations | [] | Список удалённых путей Rclone |
 | retries | 3 | Количество попыток внутри Rclone (минимум 1) |
 | verify | true | Скачать каждый загруженный зашифрованный архив потоком и сравнить SHA-256 |
@@ -164,7 +198,7 @@ python backup.py --config /path/to/other.toml config show
 сопоставляется с именем файла или каталога на любой глубине; с "/"
 — с полным путём внутри архива, начиная с имени исходного файла
 или каталога. Сопоставление регистрозависимое. Например:
-`["*.tmp", ".DS_Store", "Obsidian/.obsidian/cache"]`.
+`["*.tmp", ".DS_Store", "Documents/cache"]`.
 Исключение каталога исключает его содержимое.
 
 ### Имена архивов
@@ -173,7 +207,7 @@ python backup.py --config /path/to/other.toml config show
   формат архива и расширение Age.
 - `notes_2026-12-28_16-50-00Z_2.tar.gz.age` — второе сохранение при
   совпадении имени на диске. Дальше идут `_3`, `_4` и так далее.
-- `obsidian_2026-12-28_16-50-00Z_a3f71c08.tar.gz.age` — для задач с
+- `documents_2026-12-28_16-50-00Z_a3f71c08.tar.gz.age` — для задач с
   удалёнными назначениями добавляются восемь случайных символов,
   чтобы уменьшить риск совпадений после удаления локальной копии.
 
@@ -214,10 +248,25 @@ python backup.py --config /path/to/other.toml config show
 
 Команда `decrypt` работает с локальным файлом, включая архивы со старыми
 именами. Нужны Age и файл приватного ключа. Конфигурация и Rclone для
-расшифровки не требуются. Если копия хранится в облаке, сначала скачайте её.
+расшифровки не требуются. По умолчанию команда запрашивает **путь к файлу**
+приватного ключа. Сам секретный ключ в терминал вводить не нужно.
 
 ```console
-rclone copyto "gdrive:Backups/notes/ИМЯ_АРХИВА.tar.gz.age" "restore.tar.gz.age"
+python backup.py decrypt restore.tar.gz.age
+```
+
+Для запуска без запроса задайте `-i` / `--identity` или добавьте в
+`config.toml` отдельный раздел. Опция командной строки имеет приоритет.
+
+```toml
+[decrypt]
+identity_file = "~/private/backup-key.txt"
+```
+
+Если копия хранится в облаке, сначала скачайте её.
+
+```console
+rclone copyto "gdrive:Backups/documents/ИМЯ_АРХИВА.tar.gz.age" "restore.tar.gz.age"
 python backup.py decrypt restore.tar.gz.age -i /path/to/backup-key.txt
 ```
 
@@ -227,7 +276,7 @@ python backup.py decrypt restore.tar.gz.age -i /path/to/backup-key.txt
 задайте `-o`. Например, для зашифрованного ZIP выполните
 
 ```console
-python backup.py decrypt copy.bin --identity backup-key.txt --output recovered/notes.zip
+python backup.py decrypt copy.bin --identity backup-key.txt --output recovered/music.zip
 ```
 
 Скрипт создаёт недостающие каталоги, сохраняет исходный шифротекст и
@@ -245,7 +294,7 @@ tar -xf restore.tar.gz -C restored
 ```
 
 ```console
-python -m zipfile -e recovered/notes.zip restored-zip
+python -m zipfile -e recovered/music.zip restored-zip
 ```
 
 Сверьте восстановленные файлы с оригиналами. Храните открытые данные

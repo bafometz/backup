@@ -32,10 +32,10 @@ class BackupTests(unittest.TestCase):
         return result
 
     def roundtrip(self, key):
-        self.cli("--config", self.config, "backup", "--ask-recipient", stdin=key)
+        self.cli("--config", self.config, "backup", stdin=key)
         archive, = self.output.glob("*.age")
         self.assertRegex(archive.name, r"^notes_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\dZ\.tar\.gz\.age$")
-        self.cli("decrypt", archive, "-i", self.identity)
+        self.cli("decrypt", archive, stdin=str(self.identity))
         with tarfile.open(archive.with_suffix("")) as tar:
             self.assertEqual(tar.extractfile("note.txt").read(), b"hello")
         self.cli("decrypt", archive, "-i", self.identity, ok=False)
@@ -51,8 +51,7 @@ class BackupTests(unittest.TestCase):
         key = subprocess.check_output(["age-keygen", "-y", self.identity], text=True)
         self.roundtrip(key)
 
-    @unittest.skipUnless(os.name == "posix", "uses executable script")
-    def test_cli_with_stub(self):
+    def install_stub(self):
         stub = self.root / "age"
         stub.write_text(f"""#!{sys.executable}
 import sys
@@ -69,14 +68,69 @@ Path(args[3]).write_bytes(sys.stdin.buffer.read() + b'END')
 """)
         stub.chmod(0o700)
         self.identity.touch()
+
+    @unittest.skipUnless(os.name == "posix", "uses executable script")
+    def test_cli_paths(self):
+        self.install_stub()
+        home = self.root / "home"
+        home.mkdir()
+        (home / "public key.txt").touch()
+        config_dir = home / "settings"
+        config_dir.mkdir()
+        (config_dir / "job.toml").write_text(
+            '[backups.music]\npaths = ["../../note.txt"]\noutput_dir = "~/Мои копии"\n',
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, HOME=str(home),
+                        PATH=str(self.root) + os.pathsep + os.environ["PATH"]):
+            self.cli("--config", "./home/settings/job.toml", "backup",
+                     "--recipient-file", "./home/public key.txt")
+            archive, = (home / "Мои копии").glob("*.age")
+            self.cli("decrypt", f"~/Мои копии/{archive.name}", "-i", "home/../identity.txt",
+                     "-o", "./result/new file.tar.gz")
+            self.cli("decrypt", archive.relative_to(self.root), "-o", "~/second.tar.gz",
+                     stdin="./identity.txt")
+            for path in (self.root / "result/new file.tar.gz", home / "second.tar.gz"):
+                with tarfile.open(path) as tar:
+                    self.assertEqual(tar.extractfile("note.txt").read(), b"hello")
+
+    @unittest.skipUnless(os.name == "posix", "uses executable script")
+    def test_cli_with_stub(self):
+        self.install_stub()
         with patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"]):
+            keys = self.root / "keys"
+            keys.mkdir()
+            (keys / "recipient.txt").touch()
+            self.assertIn("Public age recipient", self.cli(
+                "--config", self.config, "backup", ok=False
+            ).stdout)
+            self.cli("--config", self.config, "config", "validate")
             self.roundtrip("age1test")
             run = ("--config", self.config, "backup")
             self.cli(*run, "--recipient", "age1test")
-            self.cli(*run, "--recipient-file", stub)
+            self.cli(*run, "--recipient-file", self.root / "age")
             self.cli(*run, "--ask-recipient", stdin="  \n", ok=False)
             self.cli(*run, "--recipient", "age1test", "--ask-recipient", ok=False)
             self.assertEqual(len(list(self.output.glob("*.age"))), 3)
+
+            self.config.write_text(
+                '[decrypt]\nidentity_file = "identity.txt"\n'
+                '[backups.fixed]\npaths = ["note.txt"]\nrecipient_file = "keys/recipient.txt"\n'
+                '[backups.one]\npaths = ["note.txt"]\n[backups.two]\npaths = ["note.txt"]\n'
+            )
+            self.cli(*run, "fixed")
+            result = self.cli(*run, stdin="age1test")
+            self.assertIn("recipient for one, two", result.stdout)
+            self.assertEqual(result.stdout.count("Public age recipient"), 1)
+            archive = next(self.output.glob("one_*.age"))
+            self.cli("--config", self.config, "decrypt", archive)
+            self.config.write_text('[defaults]\nrecipient_file = "keys/recipient.txt"\n'
+                                   '[backups.notes]\npaths = ["note.txt"]\n')
+            self.cli(*run)
+            self.cli(*run, "--ask-recipient", stdin="age1test")
+            (keys / "recipient.txt").unlink()
+            self.assertNotIn("Public age recipient", self.cli(*run, ok=False).stdout)
+            self.cli(*run, "--recipient", "age1test")
 
     @unittest.skipUnless(os.name == "posix", "POSIX fallback")
     def test_no_hardlinks(self):
@@ -89,6 +143,47 @@ Path(args[3]).write_bytes(sys.stdin.buffer.read() + b'END')
             with self.assertRaises(FileExistsError):
                 backup.publish(partial, target)
             self.assertEqual(target.read_bytes(), b"complete")
+
+    def test_config_paths(self):
+        home = self.root / "Мой профиль"
+        home.mkdir()
+        (home / "song.mp3").touch()
+        config_dir = self.root / "Documents" / "config"
+        config_dir.mkdir(parents=True)
+        config = config_dir / "пример.toml"
+        config.write_text(
+            '[backups.docs]\npaths = ["..", "~/song.mp3"]\n'
+            'output_dir = "../../Мои копии"\nrecipient_file = "~/public.txt"\n'
+            '[decrypt]\nidentity_file = "../../identity.txt"\n', encoding="utf-8"
+        )
+        (home / "public.txt").touch()
+        with patch.dict(os.environ, HOME=str(home), USERPROFILE=str(home)):
+            self.cli("--config", "Documents/config/пример.toml", "config", "validate")
+            job = backup.load_config(config)["docs"]
+            self.assertEqual(job["paths"], [config_dir.parent.resolve(), home / "song.mp3"])
+            self.assertEqual(job["output_dir"], self.root.resolve() / "Мои копии")
+            self.assertEqual(job["recipient_file"], home / "public.txt")
+            self.assertEqual(backup.read_config(config)["decrypt"]["identity_file"],
+                             self.root.resolve() / "identity.txt")
+            self.assertIn("Documents", [name for _, name in backup.all_entries(job)])
+            config = home / "config.json"
+            config.write_text('{"backups":{"home":{"paths":["~"],"output_dir":"../out"}}}')
+            self.cli("--config", "~/config.json", "config", "validate")
+            self.assertEqual(backup.load_config(config)["home"]["paths"], [home])
+
+    @unittest.skipUnless(os.name == "posix", "uses symlinks")
+    def test_parent_does_not_hide_source_link(self):
+        (self.root / "dir").mkdir()
+        (self.root / "link").symlink_to(self.root / "note.txt")
+        self.config.write_text('[backups.notes]\npaths = ["dir/../link"]\n')
+        result = self.cli("--config", self.config, "config", "validate", ok=False)
+        self.assertIn("Links/reparse points", result.stderr)
+
+    @unittest.skipUnless(os.name == "nt", "Windows native paths")
+    def test_windows_paths(self):
+        self.assertEqual(backup.expand_path(Path(r"~\Documents")), Path.home() / "Documents")
+        for value in (r"D:\Documents", r"\\server\share\Documents"):
+            self.assertEqual(backup.local_path(value, self.root, "paths"), Path(value))
 
     def test_collision(self):
         job = backup.load_config(self.config)["notes"]

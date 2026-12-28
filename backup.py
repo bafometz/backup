@@ -28,7 +28,7 @@ DEFAULTS = {
     "format": "tar.gz",
     "compression_level": 6,
     "output_dir": "./backups",
-    "recipient_file": "./keys/recipient.txt",
+    "recipient_file": None,
     "destinations": [],
     "retries": 3,
     "verify": True,
@@ -63,11 +63,22 @@ def string_list(value: Any, label: str) -> list[str]:
     return value
 
 
+def expand_path(path: Path, base: Path | None = None) -> Path:
+    path = path.expanduser()
+    if not path.is_absolute():
+        path = (base if base is not None else Path.cwd()) / path
+    # Resolve through the last ".." only. Keep the final source link visible to lstat.
+    if ".." in path.parts:
+        parts = path.parts
+        end = len(parts) - parts[::-1].index("..")
+        path = Path(*parts[:end]).resolve().joinpath(*parts[end:])
+    return path
+
+
 def local_path(value: Any, base: Path, label: str) -> Path:
     if not isinstance(value, str) or not value.strip():
         fail(f"{label}: expected a non-empty path")
-    path = Path(value).expanduser()
-    return path if path.is_absolute() else base / path
+    return expand_path(Path(value), base)
 
 
 def json_object(pairs: list[tuple[str, Any]]) -> dict:
@@ -79,8 +90,8 @@ def json_object(pairs: list[tuple[str, Any]]) -> dict:
     return result
 
 
-def load_config(path: Path) -> dict[str, dict]:
-    path = path.expanduser().absolute()
+def read_config(path: Path) -> dict:
+    path = expand_path(path)
     if path.suffix.lower() == ".toml":
         with path.open("rb") as stream:
             config = tomllib.load(stream)
@@ -91,10 +102,22 @@ def load_config(path: Path) -> dict[str, dict]:
         fail(f"Unsupported config file extension: {path.suffix}")
 
     config = table(config, "config")
-    check_keys(config, {"version", "defaults", "backups"}, "config")
+    check_keys(config, {"version", "defaults", "backups", "decrypt"}, "config")
     if type(config.get("version", 1)) is not int or config.get("version", 1) != 1:
         fail("Unsupported configuration version; expected 1")
 
+    settings = table(config.get("decrypt", {}), "decrypt")
+    check_keys(settings, {"identity_file"}, "decrypt")
+    if "identity_file" in settings:
+        settings["identity_file"] = local_path(
+            settings["identity_file"], path.parent, "decrypt.identity_file"
+        )
+    return config
+
+
+def load_config(path: Path) -> dict[str, dict]:
+    path = expand_path(path)
+    config = read_config(path)
     defaults = table(config.get("defaults", {}), "defaults")
     check_keys(defaults, set(DEFAULTS), "defaults")
     jobs = table(config.get("backups"), "backups")
@@ -153,9 +176,10 @@ def validate_settings(job: dict, name: str, base: Path) -> None:
         fail(f"{label}.paths: at least one source is required")
     job["paths"] = [local_path(p, base, f"{label}.paths") for p in paths]
     job["output_dir"] = local_path(job["output_dir"], base, f"{label}.output_dir")
-    job["recipient_file"] = local_path(
-        job["recipient_file"], base, f"{label}.recipient_file"
-    )
+    if job["recipient_file"] is not None:
+        job["recipient_file"] = local_path(
+            job["recipient_file"], base, f"{label}.recipient_file"
+        )
 
 
 def source_kind(path: Path) -> str:
@@ -175,7 +199,7 @@ def source_kind(path: Path) -> str:
 
 def preflight(name: str, job: dict) -> None:
     recipient = job["recipient_file"]
-    if "recipient" not in job and not recipient.is_file():
+    if recipient is not None and not recipient.is_file():
         raise FileNotFoundError(f"{name}: recipient file not found: {recipient}")
     output = job["output_dir"].resolve()
     seen: set[str] = set()
@@ -188,7 +212,7 @@ def preflight(name: str, job: dict) -> None:
         seen.add(root.casefold())
         if kind == "dir" and output.is_relative_to(path.resolve()):
             fail(f"{name}: output directory is inside source: {path}")
-        if "recipient" in job and not recipient.exists():
+        if recipient is None:
             continue
         if kind == "dir" and recipient.resolve().is_relative_to(path.resolve()):
             # Public key is not secret, but the adjacent identity may be.
@@ -317,14 +341,14 @@ def publish(partial: Path, target: Path) -> None:
 
 
 def decrypt(source: Path, identity: Path, output: Path | None) -> None:
-    source = source.expanduser().absolute()
-    identity = identity.expanduser().absolute()
+    source = expand_path(source)
+    identity = expand_path(identity)
     if output is None:
         if source.suffix.lower() != ".age" or source.stem in (".", ".."):
             fail("Specify --output for input without a usable .age suffix")
         target = source.with_suffix("")
     else:
-        target = output.expanduser().absolute()
+        target = expand_path(output)
     for path in (source, identity):
         if not path.is_file():
             raise FileNotFoundError(f"File not found: {path}")
@@ -408,13 +432,13 @@ def require_tools(selected: list[tuple[str, dict]]) -> None:
 
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(description=__doc__)
-    root.add_argument("--config", type=Path, default=Path("config.toml"),
+    root.add_argument("--config", type=Path,
                       help="TOML or JSON file (default: config.toml)")
     commands = root.add_subparsers(dest="command", required=True)
-    run = commands.add_parser("backup", help="run enabled jobs or selected jobs")
+    run = commands.add_parser("backup", help="run jobs, prompting for any unconfigured public key")
     keys = run.add_mutually_exclusive_group()
     keys.add_argument("--ask-recipient", action="store_true",
-                      help="prompt once for a public age recipient")
+                      help="prompt once, overriding configured recipient files")
     keys.add_argument("--recipient", metavar="KEY", help="use a public age recipient directly")
     keys.add_argument(
         "--recipient-file", type=Path, metavar="PATH",
@@ -423,7 +447,7 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("names", nargs="*", metavar="JOB")
     dec = commands.add_parser("decrypt", help="decrypt a local archive without extracting it")
     dec.add_argument("archive", type=Path, help="encrypted file")
-    dec.add_argument("-i", "--identity", type=Path, required=True, help="private age identity file")
+    dec.add_argument("-i", "--identity", type=Path, help="private age identity file (prompt if unconfigured)")
     dec.add_argument("-o", "--output", type=Path, help="new file (default: strip .age)")
     config = commands.add_parser("config", help="inspect and validate configuration")
     actions = config.add_subparsers(dest="action", required=True)
@@ -435,11 +459,18 @@ def parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = parser().parse_args()
+    config = args.config or Path("config.toml")
     if args.command == "decrypt":
         require_tools([])
-        decrypt(args.archive, args.identity, args.output)
+        identity = args.identity
+        if identity is None and (args.config is not None or config.is_file()):
+            identity = read_config(config).get("decrypt", {}).get("identity_file")
+        if identity is None:
+            value = input("Path to private age identity file: ").strip()
+            identity = local_path(value, Path.cwd(), "identity")
+        decrypt(args.archive, identity, args.output)
         return
-    jobs = load_config(args.config)
+    jobs = load_config(config)
     if args.command == "config":
         if args.action == "show":
             if args.name is not None and args.name not in jobs:
@@ -455,17 +486,26 @@ def main() -> None:
 
     selected = select_jobs(jobs, args.names)
     require_tools(selected)
-    if args.ask_recipient or args.recipient is not None:
-        key = input("Public age recipient (age1...): ") if args.ask_recipient else args.recipient
+    if args.recipient_file is not None:
+        recipient = expand_path(args.recipient_file)
+        for _, job in selected:
+            job["recipient_file"] = recipient
+    elif args.ask_recipient or args.recipient is not None:
+        for _, job in selected:
+            job["recipient_file"] = None
+    for name, job in selected:
+        preflight(name, job)
+
+    missing = [name for name, job in selected if job["recipient_file"] is None]
+    if missing:
+        key = args.recipient
+        if key is None:
+            key = input(f"Public age recipient for {', '.join(missing)} (age1...): ")
         key = key.strip()
         if not key or len(key.splitlines()) != 1 or "PRIVATE KEY" in key or "AGE-SECRET-KEY" in key:
             fail("Expected one public age recipient")
-        selected = [(name, job | {"recipient": key}) for name, job in selected]
-    elif args.recipient_file is not None:
-        recipient = args.recipient_file.expanduser().absolute()
-        selected = [(name, job | {"recipient_file": recipient}) for name, job in selected]
-    for name, job in selected:
-        preflight(name, job)
+        for name in missing:
+            jobs[name]["recipient"] = key
     for name, job in selected:
         backup(name, job)
 
@@ -476,4 +516,4 @@ if __name__ == "__main__":
     except (ValueError, OSError, subprocess.CalledProcessError, RuntimeError) as error:
         raise SystemExit(f"Error: {error}") from None
     except EOFError:
-        raise SystemExit("Error: no public key provided") from None
+        raise SystemExit("Error: no key or key file provided") from None

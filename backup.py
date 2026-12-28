@@ -6,6 +6,7 @@ import argparse
 import bz2
 import errno
 import fnmatch
+import getpass
 import gzip
 import hashlib
 import json
@@ -15,9 +16,11 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
+import warnings
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -94,7 +97,12 @@ def read_config(path: Path) -> dict:
     path = expand_path(path)
     if path.suffix.lower() == ".toml":
         with path.open("rb") as stream:
-            config = tomllib.load(stream)
+            try:
+                config = tomllib.load(stream)
+            except tomllib.TOMLDecodeError as error:
+                raise ValueError(
+                    f'{path}: {error}. Quote TOML paths, e.g. recipient_file = "./recipient.txt"'
+                ) from error
     elif path.suffix.lower() == ".json":
         with path.open(encoding="utf-8-sig") as stream:
             config = json.load(stream, object_pairs_hook=json_object)
@@ -340,9 +348,26 @@ def publish(partial: Path, target: Path) -> None:
         raise
 
 
-def decrypt(source: Path, identity: Path, output: Path | None) -> None:
+def read_private_key() -> bytes:
+    if sys.stdin.isatty():
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            try:
+                value = getpass.getpass("Private age key (AGE-SECRET-KEY-...): ")
+            except getpass.GetPassWarning:
+                fail("Cannot hide private key input. Use --identity FILE.")
+    else:
+        value = input()
+    key = value.strip()
+    if not key.startswith("AGE-SECRET-KEY-") or len(key.splitlines()) != 1:
+        fail("Expected a private age key. For a key file use --identity FILE.")
+    return (key + "\n").encode("utf-8")
+
+
+def decrypt(source: Path, identity: Path | None, output: Path | None) -> None:
     source = expand_path(source)
-    identity = expand_path(identity)
+    if identity is not None:
+        identity = expand_path(identity)
     if output is None:
         if source.suffix.lower() != ".age" or source.stem in (".", ".."):
             fail("Specify --output for input without a usable .age suffix")
@@ -350,17 +375,19 @@ def decrypt(source: Path, identity: Path, output: Path | None) -> None:
     else:
         target = expand_path(output)
     for path in (source, identity):
-        if not path.is_file():
+        if path is not None and not path.is_file():
             raise FileNotFoundError(f"File not found: {path}")
     if target.exists() or target.is_symlink():
         raise FileExistsError(f"Refusing to overwrite: {target}")
 
+    secret = read_private_key() if identity is None else None
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".decrypt-", dir=target.parent) as staging:
         with tempfile.NamedTemporaryFile(dir=staging, delete=False) as stream:
             partial = Path(stream.name)
-            subprocess.run(["age", "-d", "-i", str(identity), str(source)],
-                           stdout=stream, check=True)
+            identity_arg = str(identity) if identity is not None else "-"
+            subprocess.run(["age", "-d", "-i", identity_arg, str(source)],
+                           input=secret, stdout=stream, check=True)
         publish(partial, target)
     print(f"Decrypted archive: {target}")
 
@@ -433,7 +460,7 @@ def require_tools(selected: list[tuple[str, dict]]) -> None:
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(description=__doc__)
     root.add_argument("--config", type=Path,
-                      help="TOML or JSON file (default: config.toml)")
+                      help="TOML or JSON file (default: config.toml next to the script)")
     commands = root.add_subparsers(dest="command", required=True)
     run = commands.add_parser("backup", help="run jobs, prompting for any unconfigured public key")
     keys = run.add_mutually_exclusive_group()
@@ -447,7 +474,7 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("names", nargs="*", metavar="JOB")
     dec = commands.add_parser("decrypt", help="decrypt a local archive without extracting it")
     dec.add_argument("archive", type=Path, help="encrypted file")
-    dec.add_argument("-i", "--identity", type=Path, help="private age identity file (prompt if unconfigured)")
+    dec.add_argument("-i", "--identity", type=Path, help="private age identity file (default: prompt for the private key)")
     dec.add_argument("-o", "--output", type=Path, help="new file (default: strip .age)")
     config = commands.add_parser("config", help="inspect and validate configuration")
     actions = config.add_subparsers(dest="action", required=True)
@@ -459,15 +486,12 @@ def parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = parser().parse_args()
-    config = args.config or Path("config.toml")
+    config = args.config or Path(__file__).resolve().with_name("config.toml")
     if args.command == "decrypt":
         require_tools([])
         identity = args.identity
         if identity is None and (args.config is not None or config.is_file()):
             identity = read_config(config).get("decrypt", {}).get("identity_file")
-        if identity is None:
-            value = input("Path to private age identity file: ").strip()
-            identity = local_path(value, Path.cwd(), "identity")
         decrypt(args.archive, identity, args.output)
         return
     jobs = load_config(config)

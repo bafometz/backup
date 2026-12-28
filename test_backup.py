@@ -17,6 +17,9 @@ class BackupTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        self.script = self.root / "tools" / "backup.py"
+        self.script.parent.mkdir()
+        shutil.copyfile(backup.__file__, self.script)
         self.config = self.root / "example.toml"
         self.config.write_text('[backups.notes]\npaths = ["note.txt"]\n')
         (self.root / "note.txt").write_bytes(b"hello")
@@ -25,17 +28,36 @@ class BackupTests(unittest.TestCase):
 
     def cli(self, *args, stdin="", ok=True):
         result = subprocess.run(
-            [sys.executable, backup.__file__, *args], cwd=self.root,
+            [sys.executable, self.script, *args], cwd=self.root,
             input=stdin, text=True, capture_output=True,
         )
         self.assertEqual(result.returncode == 0, ok, result.stderr)
         return result
 
+    def test_config_next_to_script(self):
+        config = self.script.with_name("config.toml")
+        config.write_text('[backups.documents]\npaths = ["../note.txt"]\n')
+        (self.root / "config.toml").write_text(self.config.read_text())
+        self.cli("config", "validate")
+        self.cli("config", "show", "documents")
+        self.cli("--config", "./config.toml", "config", "show", "notes")
+        self.cli("--config", "missing.toml", "config", "show", ok=False)
+        if os.name == "posix":
+            link = self.root / "alias.py"
+            link.symlink_to(self.script)
+            self.script = link
+            self.cli("config", "show", "documents")
+        config.unlink()
+        self.cli("config", "show", ok=False)
+
     def roundtrip(self, key):
         self.cli("--config", self.config, "backup", stdin=key)
         archive, = self.output.glob("*.age")
         self.assertRegex(archive.name, r"^notes_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\dZ\.tar\.gz\.age$")
-        self.cli("decrypt", archive, stdin=str(self.identity))
+        secret = next(line for line in self.identity.read_text().splitlines()
+                      if line.startswith("AGE-SECRET-KEY-"))
+        result = self.cli("decrypt", archive, stdin=secret)
+        self.assertNotIn(secret, result.stdout + result.stderr)
         with tarfile.open(archive.with_suffix("")) as tar:
             self.assertEqual(tar.extractfile("note.txt").read(), b"hello")
         self.cli("decrypt", archive, "-i", self.identity, ok=False)
@@ -58,7 +80,11 @@ import sys
 from pathlib import Path
 args = sys.argv[1:]
 if args[0] == '-d':
-    assert args[1] == '-i' and Path(args[2]).is_file()
+    assert args[1] == '-i' and len(args) == 4
+    if args[2] == '-':
+        assert sys.stdin.read() == 'AGE-SECRET-KEY-TEST\\n'
+    else:
+        assert Path(args[2]).is_file()
     data = Path(args[3]).read_bytes()
     sys.stdout.buffer.write(data[:-3])
     sys.exit(0 if data.endswith(b'END') else 1)
@@ -67,7 +93,7 @@ assert args[2] == '-o'
 Path(args[3]).write_bytes(sys.stdin.buffer.read() + b'END')
 """)
         stub.chmod(0o700)
-        self.identity.touch()
+        self.identity.write_text("AGE-SECRET-KEY-TEST")
 
     @unittest.skipUnless(os.name == "posix", "uses executable script")
     def test_cli_paths(self):
@@ -89,7 +115,7 @@ Path(args[3]).write_bytes(sys.stdin.buffer.read() + b'END')
             self.cli("decrypt", f"~/Мои копии/{archive.name}", "-i", "home/../identity.txt",
                      "-o", "./result/new file.tar.gz")
             self.cli("decrypt", archive.relative_to(self.root), "-o", "~/second.tar.gz",
-                     stdin="./identity.txt")
+                     stdin="AGE-SECRET-KEY-TEST")
             for path in (self.root / "result/new file.tar.gz", home / "second.tar.gz"):
                 with tarfile.open(path) as tar:
                     self.assertEqual(tar.extractfile("note.txt").read(), b"hello")
@@ -143,6 +169,33 @@ Path(args[3]).write_bytes(sys.stdin.buffer.read() + b'END')
             with self.assertRaises(FileExistsError):
                 backup.publish(partial, target)
             self.assertEqual(target.read_bytes(), b"complete")
+
+    def test_relative_recipient(self):
+        folder = self.root / "settings"
+        folder.mkdir()
+        config = folder / "config.toml"
+        (folder / "recipient.txt").touch()
+        template = ('[defaults]\nformat = "tar.xz"\ndestinations = ["Dropbox:Backups"]\n'
+                    '{}\n[backups.docs]\npaths = ["../note.txt"]\n')
+        config.write_text(template.format('recipient_file = "./recipient.txt"'))
+        self.cli("--config", "settings/config.toml", "config", "validate")
+        self.assertEqual(backup.load_config(config)["docs"]["recipient_file"],
+                         folder / "recipient.txt")
+        config.write_text(template.format("# recipient_file=./recipient.txt"))
+        self.assertIsNone(backup.load_config(config)["docs"]["recipient_file"])
+        config.write_text(template.format("recipient_file=./recipient.txt"))
+        error = self.cli("--config", config, "config", "validate", ok=False)
+        self.assertIn('recipient_file = "./recipient.txt"', error.stderr)
+
+    def test_hidden_input(self):
+        with patch("sys.stdin.isatty", return_value=True), patch(
+            "getpass.getpass", return_value="AGE-SECRET-KEY-TEST"
+        ) as prompt:
+            self.assertEqual(backup.read_private_key(), b"AGE-SECRET-KEY-TEST\n")
+            prompt.assert_called_once()
+            prompt.return_value = "./identity.txt"
+            with self.assertRaises(ValueError):
+                backup.read_private_key()
 
     def test_config_paths(self):
         home = self.root / "Мой профиль"
